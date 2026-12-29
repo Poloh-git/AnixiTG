@@ -1,0 +1,23 @@
+# Для AnixiHost. Публикацию TCP/8443 разрешает только администратор хоста.
+services:
+  mtproxy:
+    build: .
+    restart: unless-stopped
+    init: true
+    expose:
+      - "8080"
+    environment:
+      PROXY_SECRET: "${PROXY_SECRET:-${APP_SECRET:?Set APP_SECRET in AnixiHost}}"
+      MAX_CONNECTIONS: "${MAX_CONNECTIONS:-64}"
+    read_only: true
+    cap_drop: [ALL]
+    security_opt: ["no-new-privileges:true"]
+    ulimits:
+      nofile:
+        soft: 4096
+        hard: 4096
+    logging:
+      driver: local
+      options:
+        max-size: "2m"
+        max-file: "2"

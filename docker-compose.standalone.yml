@@ -1,0 +1,7 @@
+# Дополнение для запуска через ./proxy вне панели.
+services:
+  mtproxy:
+    ports:
+      - "${BIND_IP:-0.0.0.0}:${PORT:-8443}:8443/tcp"
+    pids_limit: 64
+    mem_limit: 256m

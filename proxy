@@ -1,0 +1,121 @@
+#!/usr/bin/env python3
+"""Управление AnixiTG на сервере. Ввод из .env не выполняется как код."""
+import argparse
+import ipaddress
+import os
+from pathlib import Path
+import re
+import secrets
+import subprocess
+import sys
+import tempfile
+from urllib.parse import urlencode
+
+ROOT = Path(__file__).resolve().parent
+ENV = ROOT / ".env"
+
+
+def validate(settings):
+    host = settings.get("PUBLIC_HOST", "")
+    try:
+        addr = ipaddress.IPv4Address(host)
+        if not addr.is_global or addr.is_multicast:
+            raise SystemExit("Нужен публичный IPv4 или домен сервера.")
+    except ipaddress.AddressValueError:
+        label = r"[A-Za-z0-9](?:[A-Za-z0-9-]{0,61}[A-Za-z0-9])?"
+        if len(host) > 253 or not re.fullmatch(rf"(?:{label}\.)+[A-Za-z]{{2,63}}", host):
+            raise SystemExit("Укажите IPv4 или домен без https://, пути и порта.")
+    for name, maximum in (("PORT", 65535), ("MAX_CONNECTIONS", 512)):
+        value = settings.get(name, "")
+        if not re.fullmatch(r"[1-9][0-9]{0,4}", value) or int(value) > maximum:
+            raise SystemExit(f"{name} должен быть от 1 до {maximum}.")
+    key = settings.get("PROXY_SECRET", "")
+    if not re.fullmatch(r"[a-fA-F0-9]{32}", key) or len(set(key.lower())) < 2:
+        raise SystemExit("Проверьте PROXY_SECRET в .env. Нужен случайный ключ из 32 hex-символов.")
+
+
+def read_settings(path):
+    result = {}
+    for raw in path.read_text().splitlines():
+        if not raw.strip() or raw.lstrip().startswith("#"):
+            continue
+        name, sep, value = raw.partition("=")
+        if not sep or name in result or name not in ("PUBLIC_HOST", "PORT", "MAX_CONNECTIONS", "PROXY_SECRET"):
+            raise SystemExit(f"Проверьте строки и имена настроек в {path.name}.")
+        result[name] = value.strip()
+    return result
+
+
+def save(settings):
+    validate(settings)
+    with tempfile.NamedTemporaryFile(mode="w", dir=ROOT, prefix=".env.", delete=False) as out:
+        for name, value in settings.items():
+            out.write(f"{name}={value}\n")
+    os.replace(out.name, ENV)
+
+
+def links(settings):
+    query = urlencode({"server": settings["PUBLIC_HOST"], "port": settings["PORT"],
+                       "secret": "dd" + settings["PROXY_SECRET"].lower()})
+    return f"https://t.me/proxy?{query}\ntg://proxy?{query}"
+
+
+def compose(settings, *args):
+    # Ранее экспортированный PORT не должен менять адрес в ссылке.
+    env = {**os.environ, **settings}
+    subprocess.run(["docker", "compose", "--env-file", str(ENV), "-f", "docker-compose.yml",
+                    "-f", "docker-compose.standalone.yml", *args],
+                   cwd=ROOT, env=env, check=True)
+
+
+def main():
+    parser = argparse.ArgumentParser(description="Личный прокси для приложения Telegram")
+    parser.add_argument("command", choices=["start", "link", "status", "stop", "rotate"])
+    parser.add_argument("host", nargs="?", help="Публичный IPv4 или DNS-имя для первого запуска")
+    parser.add_argument("--port", help="Внешний TCP-порт при запуске")
+    args = parser.parse_args()
+    if args.command != "start" and (args.host or args.port):
+        parser.error("Адрес и --port можно задать при start.")
+    if ENV.is_symlink():
+        raise SystemExit(".env должен быть обычным файлом.")
+    new = not ENV.exists()
+    if new and args.command != "start":
+        raise SystemExit("Сначала запустите ./proxy start")
+    settings = read_settings(ROOT / ".env.standalone.example" if new else ENV)
+    if args.command == "start":
+        if args.host:
+            settings["PUBLIC_HOST"] = args.host
+        if not settings.get("PUBLIC_HOST"):
+            settings["PUBLIC_HOST"] = input("Публичный IPv4 или домен сервера: ").strip()
+        if args.port:
+            settings["PORT"] = args.port
+        if not settings.get("PROXY_SECRET"):
+            settings["PROXY_SECRET"] = secrets.token_hex(16)
+        save(settings)
+    else:
+        validate(settings)
+    if args.command == "status":
+        return compose(settings, "ps")
+    if args.command == "stop":
+        return compose(settings, "down")
+    if args.command == "rotate":
+        settings["PROXY_SECRET"] = secrets.token_hex(16)
+        save(settings)
+    if args.command in ("start", "rotate"):
+        compose(settings, "up", "-d", "--build", "--wait", "--wait-timeout", "60")
+        if not sys.stdout.isatty():
+            print("Контейнер запущен. Для вывода ссылок выполните ./proxy link")
+            return
+    print("Ссылки содержат ключ доступа. Откройте одну из них в Telegram:")
+    print(links(settings))
+
+
+if __name__ == "__main__":
+    try:
+        main()
+    except subprocess.CalledProcessError as error:
+        sys.exit(error.returncode)
+    except FileNotFoundError as error:
+        sys.exit(f"Не найден файл или команда: {error.filename}")
+    except (KeyboardInterrupt, EOFError):
+        sys.exit("Отменено.")
